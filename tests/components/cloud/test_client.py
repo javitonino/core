@@ -20,6 +20,7 @@ from homeassistant.components.cloud.client import (
 )
 from homeassistant.components.cloud.const import (
     DATA_CLOUD,
+    DISPATCHER_REMOTE_UPDATE,
     PREF_ALEXA_REPORT_STATE,
     PREF_ENABLE_ALEXA,
     PREF_ENABLE_GOOGLE,
@@ -33,6 +34,7 @@ from homeassistant.const import CONTENT_TYPE_JSON, __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -648,14 +650,61 @@ async def test_logged_out(
     alexa_config_mock.async_deinitialize.assert_called_once_with()
 
 
-async def test_remote_enable(hass: HomeAssistant) -> None:
-    """Test enabling remote UI."""
-    prefs = MagicMock(async_update=AsyncMock(return_value=None))
+@pytest.mark.parametrize(
+    ("remote_enabled", "warned"),
+    [
+        pytest.param(False, True, id="turned_on"),
+        pytest.param(True, False, id="already_on"),
+    ],
+)
+async def test_remote_enable(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    remote_enabled: bool,
+    warned: bool,
+) -> None:
+    """Test enabling remote UI, with a warning when it was turned off."""
+    prefs = MagicMock(
+        async_update=AsyncMock(return_value=None), remote_enabled=remote_enabled
+    )
     client = CloudClient(hass, prefs, None, {}, {})
     client.cloud = MagicMock(is_logged_in=True, username="mock-username")
 
     await client.async_cloud_connect_update(True)
     prefs.async_update.assert_called_once_with(remote_enabled=True)
+    assert (
+        "Remote access was turned on from the Nabu Casa account" in caplog.text
+    ) is warned
+
+
+@pytest.mark.parametrize(
+    ("remote_enabled", "disconnect_calls", "update_dispatched"),
+    [
+        pytest.param(False, 1, False, id="turned_off"),
+        pytest.param(True, 0, True, id="turned_on"),
+    ],
+)
+async def test_remote_connect_while_turned_off(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    remote_enabled: bool,
+    disconnect_calls: int,
+    update_dispatched: bool,
+) -> None:
+    """Test a remote connection is closed when remote access is turned off."""
+    prefs = MagicMock(remote_enabled=remote_enabled)
+    client = CloudClient(hass, prefs, None, {}, {})
+    client.cloud = MagicMock()
+    client.cloud.remote.disconnect = AsyncMock()
+    updates: list[Any] = []
+    async_dispatcher_connect(hass, DISPATCHER_REMOTE_UPDATE, updates.append)
+
+    client.dispatcher_message("remote_connect")
+    await hass.async_block_till_done()
+
+    assert client.cloud.remote.disconnect.await_count == disconnect_calls
+    assert bool(updates) is update_dispatched
+    assert ("Closing a remote connection" in caplog.text) is bool(disconnect_calls)
 
 
 @pytest.mark.parametrize(

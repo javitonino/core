@@ -10,7 +10,7 @@ from typing import Any, Literal, override
 
 import aiohttp
 from hass_nabucasa.client import CloudClient as Interface, RemoteActivationNotAllowed
-from hass_nabucasa.const import DISPATCH_REMOTE_BACKEND_UP
+from hass_nabucasa.const import DISPATCH_REMOTE_BACKEND_UP, DISPATCH_REMOTE_CONNECT
 from hass_nabucasa.iot import REPAIR_CLOUD_MESSAGE
 from hass_nabucasa.remote import REPAIR_CLIENT_CERTIFICATE_ERROR
 from webrtc_models import RTCIceServer
@@ -343,6 +343,20 @@ class CloudClient(Interface):
             self._hass.async_create_task(
                 self._prefs.async_update(remote_domain=remote_domain)
             )
+        if identifier == DISPATCH_REMOTE_CONNECT and not self._prefs.remote_enabled:
+            # Remote access is turned on in the preferences before connecting,
+            # so this tunnel was opened without it, by an older library or a
+            # cloud action. Close it so it can't stay open while hidden.
+            _LOGGER.warning(
+                "Closing a remote connection that was opened while remote access"
+                " is turned off"
+            )
+            self._hass.async_create_background_task(
+                self.cloud.remote.disconnect(),
+                "cloud_remote_disconnect_unexpected",
+                eager_start=False,
+            )
+            return
         if identifier.startswith("remote_"):
             async_dispatcher_send(self._hass, DISPATCHER_REMOTE_UPDATE, data)
 
@@ -351,6 +365,12 @@ class CloudClient(Interface):
         """Process cloud remote message to client."""
         if not self._prefs.remote_allow_remote_enable:
             raise RemoteActivationNotAllowed
+        if connect and not self._prefs.remote_enabled:
+            _LOGGER.warning(
+                "Remote access was turned on from the Nabu Casa account. You can"
+                " turn it off and stop the Nabu Casa account from turning it on in"
+                " the Home Assistant Link settings"
+            )
         await self._prefs.async_update(remote_enabled=connect)
 
     @override

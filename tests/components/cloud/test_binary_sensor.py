@@ -49,6 +49,7 @@ async def test_remote_connection_sensor(
     assert state is not None
     assert state.state == "off"
 
+    await cloud.client.prefs.async_update(remote_enabled=True)
     cloud.remote.is_connected = True
     cloud.client.dispatcher_message(DISPATCH_REMOTE_CONNECT)
     await hass.async_block_till_done()
