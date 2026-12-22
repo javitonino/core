@@ -1,6 +1,5 @@
 """WebRTC signaling for streaming cameras to Google Assistant devices."""
 
-import asyncio
 from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
@@ -8,7 +7,6 @@ import logging
 import secrets
 
 from aiohttp import web
-from webrtc_models import RTCIceCandidateInit
 
 from homeassistant.components import camera
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
@@ -86,48 +84,6 @@ def _async_close_session(hass: HomeAssistant, token: str) -> None:
         session.close_camera_session()
 
 
-def _embed_candidates(sdp: str, candidates: list[RTCIceCandidateInit]) -> str:
-    """Add gathered ICE candidates to the media sections of an SDP answer."""
-    lines = sdp.replace("\r\n", "\n").rstrip("\n").split("\n")
-    media_starts = [idx for idx, line in enumerate(lines) if line.startswith("m=")]
-    if not media_starts:
-        return sdp
-
-    mids: dict[str, int] = {}
-    for section, start in enumerate(media_starts):
-        end = media_starts[section + 1] if section + 1 < len(media_starts) else None
-        for line in lines[start:end]:
-            if line.startswith("a=mid:"):
-                mids[line.removeprefix("a=mid:")] = section
-
-    extra_lines: dict[int, list[str]] = {}
-    for candidate in candidates:
-        if candidate.sdp_mid is not None and candidate.sdp_mid in mids:
-            section = mids[candidate.sdp_mid]
-        elif (
-            candidate.sdp_m_line_index is not None
-            and candidate.sdp_m_line_index < len(media_starts)
-        ):
-            section = candidate.sdp_m_line_index
-        else:
-            _LOGGER.debug(
-                "Adding candidate %s to the first media section", candidate.candidate
-            )
-            section = 0
-        extra_lines.setdefault(section, []).append(f"a={candidate.candidate}")
-
-    result: list[str] = lines[: media_starts[0]]
-    for section, start in enumerate(media_starts):
-        end = media_starts[section + 1] if section + 1 < len(media_starts) else None
-        result.extend(
-            line for line in lines[start:end] if line != "a=end-of-candidates"
-        )
-        result.extend(extra_lines.get(section, []))
-        result.append("a=end-of-candidates")
-
-    return "\r\n".join(result) + "\r\n"
-
-
 async def _async_get_webrtc_answer(
     hass: HomeAssistant, camera_entity: camera.Camera, offer: str, session_id: str
 ) -> str:
@@ -135,67 +91,14 @@ async def _async_get_webrtc_answer(
 
     The camera session is closed and HomeAssistantError raised on failure.
     """
-    answer_future: asyncio.Future[str] = hass.loop.create_future()
-    gathering_done = asyncio.Event()
-    candidates: list[RTCIceCandidateInit] = []
-    error: str | None = None
-
-    @callback
-    def send_message(message: camera.WebRTCMessage) -> None:
-        """Collect the answer and candidates from the camera.
-
-        Messages arriving after the answer is returned are ignored.
-        """
-        nonlocal error
-        match message:
-            case camera.WebRTCAnswer():
-                if not answer_future.done():
-                    answer_future.set_result(message.answer)
-            case camera.WebRTCCandidate(candidate=RTCIceCandidateInit() as candidate):
-                if candidate.candidate:
-                    candidates.append(candidate)
-                else:
-                    gathering_done.set()
-            case camera.WebRTCCandidate(candidate=candidate):
-                candidates.append(RTCIceCandidateInit(candidate.candidate))
-            case camera.WebRTCError():
-                error = message.message
-                gathering_done.set()
-                if not answer_future.done():
-                    answer_future.set_exception(HomeAssistantError(message.message))
-
-    deadline = hass.loop.time() + RTC_ANSWER_TIMEOUT
-    try:
-        async with asyncio.timeout_at(deadline):
-            await camera_entity.async_handle_async_webrtc_offer(
-                offer, session_id, send_message
-            )
-            answer = await answer_future
-    except TimeoutError as err:
-        camera_entity.close_webrtc_session(session_id)
-        raise HomeAssistantError(
-            "Failed to negotiate WebRTC session: camera did not answer in time"
-        ) from err
-    except HomeAssistantError as err:
-        camera_entity.close_webrtc_session(session_id)
-        raise HomeAssistantError(f"Failed to negotiate WebRTC session: {err}") from err
-
-    try:
-        async with asyncio.timeout_at(
-            min(deadline, hass.loop.time() + RTC_CANDIDATE_GATHERING_TIMEOUT)
-        ):
-            await gathering_done.wait()
-    except TimeoutError:
-        _LOGGER.debug(
-            "ICE candidate gathering for WebRTC session %s did not complete in time",
-            session_id,
-        )
-
-    if error is not None:
-        camera_entity.close_webrtc_session(session_id)
-        raise HomeAssistantError(f"Failed to negotiate WebRTC session: {error}")
-
-    answer = _embed_candidates(answer, candidates)
+    answer = await camera.async_get_complete_webrtc_answer(
+        hass,
+        camera_entity,
+        offer,
+        session_id,
+        answer_timeout=RTC_ANSWER_TIMEOUT,
+        gathering_timeout=RTC_CANDIDATE_GATHERING_TIMEOUT,
+    )
     answer_candidates = [
         line.removeprefix("a=")
         for line in answer.split("\r\n")

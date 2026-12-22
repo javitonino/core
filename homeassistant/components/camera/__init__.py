@@ -89,6 +89,7 @@ from .webrtc import (
     WebRTCMessage,
     WebRTCSendMessage,
     async_call_webrtc_provider,
+    async_get_complete_webrtc_answer,
     async_register_webrtc_provider,
     async_register_ws,
 )
@@ -156,6 +157,7 @@ __all__ = [
     "WebRTCError",
     "WebRTCMessage",
     "WebRTCSendMessage",
+    "async_get_complete_webrtc_answer",
     "async_get_image",
     "async_get_mjpeg_stream",
     "async_get_still_stream",

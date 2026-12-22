@@ -1,6 +1,6 @@
 """Test camera WebRTC."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -18,6 +18,7 @@ from homeassistant.components.camera import (
     WebRTCError,
     WebRTCMessage,
     WebRTCSendMessage,
+    async_get_complete_webrtc_answer,
     async_register_webrtc_provider,
     get_camera_from_entity_id,
 )
@@ -25,6 +26,7 @@ from homeassistant.components.web_rtc import async_register_ice_servers
 from homeassistant.components.websocket_api import TYPE_RESULT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.core_config import async_process_ha_core_config
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
 
 from .common import STREAM_SOURCE, WEBRTC_ANSWER, SomeTestProvider
@@ -761,3 +763,234 @@ async def test_camera_unregisters_from_webrtc_provider_on_removal(
         await camera.async_remove()
         mock_unregister.assert_called_once_with(camera)
         assert camera.webrtc_provider is None
+
+
+COMPLETE_ANSWER_SESSION_ID = "session_id"
+CANDIDATE_HOST = "candidate:1 1 udp 2130706431 192.168.1.10 50000 typ host"
+CANDIDATE_HOST_IPV6 = "candidate:2 1 udp 2130706431 fd00::10 50001 typ host"
+CANDIDATE_RELAY = (
+    "candidate:3 1 udp 41885439 203.0.113.5 3478 typ relay "
+    "raddr 198.51.100.7 rport 50002"
+)
+ANSWER_TWO_SECTIONS = (
+    "v=0\r\n"
+    "s=-\r\n"
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+    "a=mid:0\r\n"
+    f"a={CANDIDATE_HOST_IPV6}\r\n"
+    "a=end-of-candidates\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+    "a=mid:1\r\n"
+)
+
+
+def _mock_webrtc_camera(messages: list[WebRTCMessage]) -> Mock:
+    """Return a camera that sends the given messages for an offer."""
+    camera = Mock(spec=Camera)
+
+    async def async_handle_async_webrtc_offer(
+        offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
+    ) -> None:
+        for message in messages:
+            send_message(message)
+
+    camera.async_handle_async_webrtc_offer = AsyncMock(
+        side_effect=async_handle_async_webrtc_offer
+    )
+    return camera
+
+
+@pytest.mark.parametrize(
+    ("candidate_filter", "expected"),
+    [
+        pytest.param(
+            lambda _: True,
+            "v=0\r\n"
+            "s=-\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "a=mid:0\r\n"
+            f"a={CANDIDATE_HOST_IPV6}\r\n"
+            f"a={CANDIDATE_RELAY}\r\n"
+            f"a={CANDIDATE_HOST_IPV6}\r\n"
+            "a=end-of-candidates\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=mid:1\r\n"
+            f"a={CANDIDATE_HOST}\r\n"
+            f"a={CANDIDATE_HOST}\r\n"
+            "a=end-of-candidates\r\n",
+            id="all_candidates",
+        ),
+        pytest.param(
+            lambda candidate: "fd00::" not in candidate,
+            "v=0\r\n"
+            "s=-\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "a=mid:0\r\n"
+            f"a={CANDIDATE_RELAY}\r\n"
+            "a=end-of-candidates\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=mid:1\r\n"
+            f"a={CANDIDATE_HOST}\r\n"
+            f"a={CANDIDATE_HOST}\r\n"
+            "a=end-of-candidates\r\n",
+            id="filtered",
+        ),
+    ],
+)
+async def test_async_get_complete_webrtc_answer(
+    hass: HomeAssistant,
+    candidate_filter: Callable[[str], bool],
+    expected: str,
+) -> None:
+    """Test candidates are embedded in their media section of the answer."""
+    camera = _mock_webrtc_camera(
+        [
+            WebRTCAnswer(ANSWER_TWO_SECTIONS),
+            # Placed by sdpMid, then by sdpMLineIndex
+            WebRTCCandidate(RTCIceCandidateInit(CANDIDATE_HOST, sdp_mid="1")),
+            WebRTCCandidate(RTCIceCandidateInit(CANDIDATE_HOST, sdp_m_line_index=1)),
+            # Without a known section, added to the first one
+            WebRTCCandidate(RTCIceCandidate(CANDIDATE_RELAY)),
+            WebRTCCandidate(
+                RTCIceCandidateInit(CANDIDATE_HOST_IPV6, sdp_m_line_index=5)
+            ),
+            WebRTCCandidate(RTCIceCandidateInit("")),
+        ]
+    )
+
+    answer = await async_get_complete_webrtc_answer(
+        hass,
+        camera,
+        WEBRTC_OFFER,
+        COMPLETE_ANSWER_SESSION_ID,
+        answer_timeout=10,
+        gathering_timeout=10,
+        candidate_filter=candidate_filter,
+    )
+
+    assert answer == expected
+    camera.close_webrtc_session.assert_not_called()
+
+
+async def test_async_get_complete_webrtc_answer_without_media(
+    hass: HomeAssistant,
+) -> None:
+    """Test an answer without media sections is returned unchanged."""
+    camera = _mock_webrtc_camera(
+        [
+            WebRTCAnswer("v=0\r\n"),
+            WebRTCCandidate(RTCIceCandidateInit(CANDIDATE_HOST)),
+            WebRTCCandidate(RTCIceCandidateInit("")),
+        ]
+    )
+
+    answer = await async_get_complete_webrtc_answer(
+        hass,
+        camera,
+        WEBRTC_OFFER,
+        COMPLETE_ANSWER_SESSION_ID,
+        answer_timeout=10,
+        gathering_timeout=10,
+    )
+
+    assert answer == "v=0\r\n"
+
+
+async def test_async_get_complete_webrtc_answer_gathering_timeout(
+    hass: HomeAssistant,
+) -> None:
+    """Test the answer includes the candidates gathered until the timeout."""
+    camera = _mock_webrtc_camera(
+        [
+            WebRTCAnswer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n"),
+            WebRTCCandidate(RTCIceCandidateInit(CANDIDATE_HOST, sdp_mid="0")),
+        ]
+    )
+
+    answer = await async_get_complete_webrtc_answer(
+        hass,
+        camera,
+        WEBRTC_OFFER,
+        COMPLETE_ANSWER_SESSION_ID,
+        answer_timeout=10,
+        gathering_timeout=0,
+    )
+
+    assert answer == (
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n"
+        f"a={CANDIDATE_HOST}\r\na=end-of-candidates\r\n"
+    )
+    camera.close_webrtc_session.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("messages", "answer_timeout", "error"),
+    [
+        pytest.param(
+            [],
+            0,
+            "Failed to negotiate WebRTC session: camera did not answer in time",
+            id="answer_timeout",
+        ),
+        pytest.param(
+            [WebRTCError("webrtc_offer_failed", "Camera error")],
+            10,
+            "Failed to negotiate WebRTC session: Camera error",
+            id="error_before_answer",
+        ),
+        pytest.param(
+            [
+                WebRTCAnswer(WEBRTC_ANSWER),
+                WebRTCError("webrtc_offer_failed", "Camera error"),
+            ],
+            10,
+            "Failed to negotiate WebRTC session: Camera error",
+            id="error_while_gathering",
+        ),
+    ],
+)
+async def test_async_get_complete_webrtc_answer_failure(
+    hass: HomeAssistant,
+    messages: list[WebRTCMessage],
+    answer_timeout: float,
+    error: str,
+) -> None:
+    """Test the session is closed when negotiation fails."""
+    camera = _mock_webrtc_camera(messages)
+
+    with pytest.raises(HomeAssistantError, match=f"^{error}$"):
+        await async_get_complete_webrtc_answer(
+            hass,
+            camera,
+            WEBRTC_OFFER,
+            COMPLETE_ANSWER_SESSION_ID,
+            answer_timeout=answer_timeout,
+            gathering_timeout=10,
+        )
+
+    camera.close_webrtc_session.assert_called_once_with(COMPLETE_ANSWER_SESSION_ID)
+
+
+async def test_async_get_complete_webrtc_answer_offer_failed(
+    hass: HomeAssistant,
+) -> None:
+    """Test the session is closed when the camera fails to handle the offer."""
+    camera = Mock(spec=Camera)
+    camera.async_handle_async_webrtc_offer = AsyncMock(
+        side_effect=HomeAssistantError("Offer failed")
+    )
+
+    with pytest.raises(
+        HomeAssistantError,
+        match="^Failed to negotiate WebRTC session: Offer failed$",
+    ):
+        await async_get_complete_webrtc_answer(
+            hass,
+            camera,
+            WEBRTC_OFFER,
+            COMPLETE_ANSWER_SESSION_ID,
+            answer_timeout=10,
+            gathering_timeout=10,
+        )
+
+    camera.close_webrtc_session.assert_called_once_with(COMPLETE_ANSWER_SESSION_ID)
